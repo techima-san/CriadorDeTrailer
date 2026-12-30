@@ -7,7 +7,10 @@ import requests
 from flask import Flask, jsonify, request, send_from_directory
 from PIL import Image, ImageDraw, ImageFont
 
-OLLAMA = "http://localhost:11434/api/generate"
+SERVIDOR = "http://127.0.0.1:11434"
+OLLAMA = SERVIDOR + "/api/generate"
+# famílias com visão, da mais para a menos indicada para esta tarefa
+PREFERENCIA = ["gemma4", "qwen3-vl", "qwen2.5vl", "gemma3", "minicpm-v", "llama3.2-vision", "llava"]
 BASE = Path(__file__).parent / "trabalhos"
 FORMATOS = {"16x9": (1920, 1080), "9x16": (1080, 1920)}
 FADE, FPS = 0.6, 30
@@ -20,12 +23,51 @@ def run(args):
         raise RuntimeError(p.stderr[-600:])
     return p.stdout
 
+def memoria_video():
+    """Memória da maior placa NVIDIA em bytes, ou 0 se não for detectada."""
+    try:
+        saida = run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"])
+        return max(int(x) for x in saida.split()) * 1024 ** 2
+    except (OSError, RuntimeError, ValueError):
+        return 0
+
+def listar_modelos():
+    """Modelos locais do Ollama, indicando quais leem imagens e o recomendado."""
+    r = requests.get(SERVIDOR + "/api/tags", timeout=30)
+    r.raise_for_status()
+    modelos = []
+    for m in r.json()["models"]:
+        if m.get("remote_host"):  # ignora modelos em nuvem
+            continue
+        try:
+            info = requests.post(SERVIDOR + "/api/show", json={"model": m["name"]}, timeout=30).json()
+            visao = "vision" in info.get("capabilities", [])
+        except (requests.RequestException, ValueError):
+            visao = False
+        modelos.append(dict(nome=m["name"], tamanho=m["size"], visao=visao, recomendado=False))
+
+    vram = memoria_video()
+
+    def pontos(m):
+        familia = m["nome"].split(":")[0].split("/")[-1]
+        posicao = PREFERENCIA.index(familia) if familia in PREFERENCIA else len(PREFERENCIA)
+        if vram:
+            cabe = m["tamanho"] * 1.2 <= vram
+            # se couber na placa, prefere o maior; se não, o menor
+            return (not cabe, posicao, -m["tamanho"] if cabe else m["tamanho"])
+        return (m["nome"] != "gemma4:12b", posicao, m["tamanho"])
+
+    com_visao = [m for m in modelos if m["visao"]]
+    if com_visao:
+        min(com_visao, key=pontos)["recomendado"] = True
+    return modelos
+
 def duracao(f):
     return float(run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                       "format=duration", "-of", "csv=p=0", str(f)]))
 
 def analisar(clipe, pasta, modelo, seg, jogos):
-    """O Gemma escolhe o quadro mais empolgante, dá uma nota e identifica o jogo."""
+    """A IA escolhe o quadro mais empolgante, dá uma nota e identifica o jogo."""
     d = duracao(clipe)
     tempos = [d * x for x in (0.15, 0.35, 0.55, 0.75, 0.9)]
     imgs = []
@@ -57,7 +99,7 @@ def analisar(clipe, pasta, modelo, seg, jogos):
             aviso = ""
             break
         except Exception as e:
-            i, nota, legenda, aviso = 2, 0.0, "", f"Gemma falhou, usei o meio do clipe: {e}"
+            i, nota, legenda, aviso = 2, 0.0, "", f"{modelo} falhou, usei o meio do clipe: {e}"
     inicio = max(0, min(tempos[i] - seg / 2, d - seg))
     return dict(arq=clipe, inicio=inicio, nota=nota, legenda=legenda, aviso=aviso)
 
@@ -174,7 +216,7 @@ def trabalho(job, pasta, clipes, avatar, modelo, seg, ordenar, jogos, link):
         try:
             cenas = []
             for i, c in enumerate(clipes):
-                JOBS[job]["msg"] = f"Gemma analisando clipe {i + 1} de {len(clipes)}"
+                JOBS[job]["msg"] = f"{modelo} analisando clipe {i + 1} de {len(clipes)}"
                 cenas.append(analisar(c, pasta, modelo, seg, jogos))
                 if cenas[-1]["aviso"]:
                     JOBS[job]["avisos"].append(cenas[-1]["aviso"])
@@ -194,7 +236,7 @@ body{margin:0;background:#1b1024;color:#f4eefa;font:16px/1.5 Verdana,sans-serif}
 main{max-width:900px;margin:auto;padding:32px 20px}
 h1{font:clamp(40px,9vw,84px)/1 Impact,sans-serif;margin:0 0 24px;border-bottom:10px solid #9146ff}
 label{display:block;margin:16px 0 4px}
-input:not([type=checkbox]),button{font:inherit;padding:10px;max-width:100%}
+input:not([type=checkbox]),select,button{font:inherit;padding:10px;max-width:100%}
 button{background:#9146ff;color:#fff;border:0;margin-top:20px;cursor:pointer}
 button:disabled{opacity:.5}
 .p{position:relative;margin:24px 0}video{width:100%;max-height:80vh;display:block;background:#000}
@@ -208,13 +250,25 @@ a{color:#c9a3ff}
 <div id="el" role="alert" style="color:#ff8a8a"></div>
 <label>Segundos de cada clipe</label><input type="number" name="seg" value="5" min="2" max="30">
 <label>Jogos prováveis (separados por vírgula)</label><input name="jogos" size="50">
-<label>Modelo no Ollama</label><input name="modelo" value="gemma4:12b">
-<label><input type="checkbox" name="ordenar" checked> Deixar o Gemma ordenar (melhor no final)</label>
+<label for="modelo">Modelo de IA</label><select id="modelo" name="modelo" required></select>
+<div id="am" role="status">Consultando o Ollama...</div>
+<label><input type="checkbox" name="ordenar" checked> Deixar a IA ordenar (melhor no final)</label>
 <button>Criar trailers</button></form>
 <p id="s" role="status"></p><div id="r"></div></main>
 <script>
 const f=document.getElementById('f'),s=document.getElementById('s'),r=document.getElementById('r'),b=f.querySelector('button');
 const l=f.elements.link,el=document.getElementById('el');
+const sel=document.getElementById('modelo'),am=document.getElementById('am');
+(async()=>{try{
+ const lista=await(await fetch('/modelos')).json();
+ if(lista.erro){am.textContent='Erro ao consultar o Ollama: '+lista.erro;return}
+ let rec='';
+ for(const m of lista){
+  const o=new Option(`${m.nome} (${(m.tamanho/1e9).toFixed(1)} GB)`+(m.recomendado?' ★ mais indicado':'')+(m.visao?'':' - não lê imagens'),m.nome,m.recomendado,m.recomendado);
+  o.disabled=!m.visao;sel.add(o);if(m.recomendado)rec=m.nome}
+ if(!rec)sel.selectedIndex=-1;
+ am.textContent=rec?'Mais indicado: '+rec:'Nenhum modelo com visão. Rode: ollama pull gemma4:12b e recarregue a página.';
+}catch{am.textContent='Não foi possível listar os modelos.'}})();
 l.oninput=()=>el.textContent='';
 l.onchange=async()=>{const v=l.value,j=await(await fetch('/validar?link='+encodeURIComponent(v))).json();
  if(l.value===v)el.textContent=j.erro||''};
@@ -235,6 +289,13 @@ f.onsubmit=async e=>{e.preventDefault();b.disabled=true;r.innerHTML='';s.textCon
 @app.get("/")
 def inicio():
     return PAGINA
+
+@app.get("/modelos")
+def modelos():
+    try:
+        return jsonify(listar_modelos())
+    except Exception as e:
+        return jsonify(erro=str(e))
 
 def validar_link(texto):
     """Devolve (link, erro): confere o formato e se o endereço responde."""
@@ -263,6 +324,9 @@ def criar():
     arquivos = [f for f in request.files.getlist("clipes") if f.filename]
     if len(arquivos) < 2:
         return jsonify(msg="Envie pelo menos 2 clipes."), 400
+    modelo = request.form.get("modelo", "")
+    if not modelo:
+        return jsonify(msg="Escolha um modelo com visão."), 400
     link, erro = validar_link(request.form.get("link", ""))
     if erro:
         return jsonify(msg=erro), 400
@@ -280,7 +344,7 @@ def criar():
     seg = min(max(float(request.form.get("seg") or 5), 2), 30)
     JOBS[job] = dict(link=link, msg="Na fila", avisos=[], pronto=False, erro=False)
     threading.Thread(target=trabalho, daemon=True, args=(
-        job, pasta, clipes, avatar, request.form["modelo"], seg, "ordenar" in request.form,
+        job, pasta, clipes, avatar, modelo, seg, "ordenar" in request.form,
         request.form.get("jogos", ""), link)).start()
     return jsonify(id=job)
 
